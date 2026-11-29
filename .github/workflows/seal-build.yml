@@ -1,0 +1,116 @@
+# Authored for the sealed build: upstream log4j 1.2 has no GitHub Actions CI.
+# Mirrors the project's own Maven build (pom.xml): `mvn verify` compiles for
+# Java 1.4, runs the Ant regression suite (tests/build.xml "runAll") through
+# maven-antrun-plugin in the test phase, and packages the OSGi bundle jar.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Ant target of tests/build.xml to run instead of runAll (e.g. Core, SocketServer)"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.6.3
+  ZULU_VERSION: 7.56.0.11-ca-jdk7.0.352
+  MAVEN_OPTS: -Dhttps.protocols=TLSv1.2 -Xmx1024m
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Full build + full upstream test suite (runAll); produces the release jar.
+          - os: ubuntu-latest
+            tests: ${{ inputs.test-filter || 'runAll' }}
+            upload: true
+          # NTEventLogAppenderTest only runs on Windows (target guarded by
+          # if="is-windows" in tests/build.xml) and needs the bundled
+          # NTEventLogAppender.amd64.dll on java.library.path.
+          - os: windows-latest
+            tests: NTEventLogAppender
+            upload: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # The Azul metadata API (used by setup-java's zulu distribution) no longer
+      # lists Java 7, so fetch the last Zulu 7 build from Azul's CDN and hand it
+      # to setup-java as a jdkfile. Maven 3.6.3 is the last line that runs on Java 7.
+      - name: Cache JDK 7 and Maven ${{ env.MAVEN_VERSION }} downloads
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tools
+          key: tools-${{ runner.os }}-zulu${{ env.ZULU_VERSION }}-maven${{ env.MAVEN_VERSION }}
+
+      - name: Download JDK 7 and Maven ${{ env.MAVEN_VERSION }}
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            curl -fsSL -o jdk7.zip "https://cdn.azul.com/zulu/bin/zulu${ZULU_VERSION}-win_x64.zip"
+          else
+            curl -fsSL -o jdk7.tar.gz "https://cdn.azul.com/zulu/bin/zulu${ZULU_VERSION}-linux_x64.tar.gz"
+          fi
+          curl -fsSL -o maven.tar.gz "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          tar xzf maven.tar.gz
+          rm maven.tar.gz
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/tools/${{ runner.os == 'Windows' && 'jdk7.zip' || 'jdk7.tar.gz' }}
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Put Maven and the NT event log DLL on PATH
+        run: |
+          echo "$RUNNER_TEMP/tools/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+
+      - name: Build and test (mvn verify, Ant target ${{ matrix.tests }})
+        id: build
+        run: |
+          java -version
+          mvn -version
+          mvn -B clean verify -Dmaven.site.skip=true -Dtests.target=${{ matrix.tests }} 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Test summary
+        if: always() && steps.build.outcome != 'skipped'
+        run: |
+          echo "==================== JUnit results (tests/build.xml target: ${{ matrix.tests }}) ===================="
+          tr -d '\r' < "$RUNNER_TEMP/build.log" | awk '
+            /\[junit\] Testsuite: / { sub(/.*Testsuite: /, ""); suite=$0; next }
+            suite != "" && /\[junit\] Tests run: / {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, f, /, /)
+              r=f[1]; sub(/Failures: /, "", f[2]); sub(/Errors: /, "", f[3])
+              printf "%-60s run=%s failures=%s errors=%s\n", suite, r, f[2], f[3]
+              suites++; tr+=r; tf+=f[2]; te+=f[3]; suite=""
+            }
+            END {
+              printf "TOTAL: %d suites, Tests run: %d, Passed: %d, Failures: %d, Errors: %d\n", suites, tr, tr-tf-te, tf, te
+              print "Skipped at runtime: 0 (JUnit 3.8.1 has no skip mechanism; every test method in the selected Ant targets executed)"
+            }'
+          echo "Excluded in source (ErrorHandler target): org.apache.log4j.varia.ErrorHandlerTestCase.test2 - renamed disabledTest2; PropertyConfigurator in 1.2.17 never wires the FallbackErrorHandler appender-ref, so the test only passed by reading test1's leftover output/temp"
+          echo "Not in upstream runAll: Syslog, Socket (tests/build.xml targets outside runAll); NTEventLogAppender runs on the windows-latest leg only (target is if=\"is-windows\")"
+
+      - name: Upload jar
+        if: matrix.upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
